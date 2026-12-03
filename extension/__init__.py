@@ -676,6 +676,54 @@ def needs_rig(obj):
     return any(m.type in DUPLICATORS and m.show_render and m.name != GN_MOD for m in obj.modifiers)
 
 
+def rig_index(obj):
+    """Where the bake-UV rig goes: right after the last modifier that makes copies. Subdivision / Curve / deforms
+    after it carry the UV along, so the bake UV belongs to the 'cage' (like an artist unwrapping before
+    subdividing) and the GLB can later use fewer subdivision levels with the same textures."""
+    last = -1
+    for i, m in enumerate(obj.modifiers):
+        if m.type in DUPLICATORS and m.show_render and m.name != GN_MOD:
+            last = i
+    return last + 1
+
+
+class _StackCut:
+    """Temporarily turn off every modifier from index `start` on (to evaluate the mesh at the rig point)."""
+
+    def __init__(self, obj, start):
+        self.mods = [m for m in list(obj.modifiers)[start:] if m.show_viewport]
+
+    def __enter__(self):
+        for m in self.mods:
+            m.show_viewport = False
+        return self
+
+    def __exit__(self, *exc):
+        for m in self.mods:
+            m.show_viewport = True
+        return False
+
+
+def rig_point_loops(context, obj):
+    """Corner count where the rig reads its proxy (the modifiers after the rig are switched off for this)."""
+    md = obj.modifiers.get(GN_MOD)
+    k = list(obj.modifiers).index(md) if md is not None else len(obj.modifiers)
+    with _StackCut(obj, k + 1 if md is not None else k):
+        dg = context.evaluated_depsgraph_get()
+        dg.update()
+        n = len(obj.evaluated_get(dg).data.loops)
+    context.evaluated_depsgraph_get().update()
+    return n
+
+
+def lowerable_subsurfs(obj):
+    """Subdivision modifiers whose levels can drop without breaking the bake UV: all of them when the bake UV is
+    on the mesh itself, else only those after the rig. Rigs from AutoBake < 0.9.2 sit last (re-bake to fix)."""
+    md = obj.modifiers.get(GN_MOD)
+    start = list(obj.modifiers).index(md) + 1 if md is not None else 0
+    return [m for m in list(obj.modifiers)[start:] if m.type == "SUBSURF" and m.show_viewport and m.levels > 0]
+
+
 def remove_uv_rig(obj):
     md = obj.modifiers.get(GN_MOD)
     if md is not None:
@@ -697,6 +745,10 @@ def attach_uv_rig(obj, proxy, ng):
     md = obj.modifiers.get(GN_MOD) or obj.modifiers.new(GN_MOD, "NODES")
     md.node_group = ng
     md.show_in_editmode = False
+    cur, want = list(obj.modifiers).index(md), rig_index(obj)
+    want = want - 1 if want > cur else want  # rig_index counts past itself when it sits before a duplicator
+    if cur != want:
+        obj.modifiers.move(cur, want)
     obj["autobake_proxy"] = proxy.name
 
 
@@ -705,9 +757,11 @@ def build_uv_rig(context, obj, complex_idx, island_margin):
     back into the live object with a Geometry Nodes modifier at the end of its stack. Mirror / Array /
     Subdivision / Curve stay live; every mirrored or arrayed copy gets its own texture space."""
     remove_uv_rig(obj)
-    dg = context.evaluated_depsgraph_get()
-    dg.update()
-    pm = bpy.data.meshes.new_from_object(obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    k = rig_index(obj)
+    with _StackCut(obj, k):
+        dg = context.evaluated_depsgraph_get()
+        dg.update()
+        pm = bpy.data.meshes.new_from_object(obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
     pm.name = f"{obj.name}_AutoBakeUV"
     if BAKE_UV not in pm.uv_layers:
         pm.uv_layers.new(name=BAKE_UV, do_init=False)
@@ -750,10 +804,7 @@ def build_uv_rig(context, obj, complex_idx, island_margin):
     for i, n in enumerate((gi, info, attr, idx, samp, store, go)):
         n.location = (i * 200 - 600, 0)
     attach_uv_rig(obj, proxy, ng)
-
-    dg = context.evaluated_depsgraph_get()
-    dg.update()
-    n_live = len(obj.evaluated_get(dg).data.loops)
+    n_live = rig_point_loops(context, obj)
     if n_live != len(pm.loops):
         remove_uv_rig(obj)
         raise BakeError(f"{obj.name}: modifier result changed while building the bake UV "
@@ -819,10 +870,9 @@ def share_bake(context, o, log):
             remove_uv_rig(x)
         attach_uv_rig(x, px, md.node_group)
         n_ok += 1
-    dg.update()
     n = len(px.data.loops)
     for x in twins:
-        if x.name not in bad and len(x.evaluated_get(dg).data.loops) != n:  # safety net: never show scrambled
+        if x.name not in bad and rig_point_loops(context, x) != n:  # safety net: never show scrambled
             remove_uv_rig(x)
             bad.append(x.name)
             n_ok -= 1
@@ -889,7 +939,8 @@ def bake_steps(context, obj, s, tex_dir, log):
     mesh.uv_layers[orig_uv].active_render = True
     if rigged:  # unwrap after Mirror / Array / GN so copies don't overlap; fed back by a GN modifier
         build_uv_rig(context, obj, complex_idx, (2.0 * mpx + 2.0) / res)
-        log.append(f"{obj.name}: bake UV unwrapped after the modifier stack ('{GN_MOD}' modifier added last)")
+        log.append(f"{obj.name}: bake UV unwrapped after Mirror/Array copies, before Subdivision "
+                   f"('{GN_MOD}' modifier)")
     else:
         unwrap(context, obj, complex_idx, (2.0 * mpx + 2.0) / res)
     mesh.uv_layers.active = mesh.uv_layers[BAKE_UV]
@@ -1107,6 +1158,8 @@ class ExportCopies:
     def __init__(self, context, objs, log):
         self.context, self.log = context, log
         self.pairs, self.base, self.cache, self.extra, self.pair_base = [], [], {}, [], []
+        self.src, self.levels, self.clean, self.old_rig = {}, {}, None, []
+        self.decimated, self.detail = {}, {}  # reduced meshes; high-to-low normal bakes per reduced mesh
         dg = context.evaluated_depsgraph_get()
         for o in objs:
             key = modifier_key(o)
@@ -1122,6 +1175,11 @@ class ExportCopies:
                         mesh.uv_layers.remove(mesh.uv_layers[n])
                     mesh.uv_layers[BAKE_UV].active_render = True
                 self.base.append(mesh)
+                self.src[mesh.name] = o
+                md = o.modifiers.get(GN_MOD)
+                if md is not None and any(m.type == "SUBSURF" and m.show_viewport for m in
+                                          list(o.modifiers)[:list(o.modifiers).index(md)]):
+                    self.old_rig.append(o.name)
                 if key is not None:
                     self.cache[key] = mesh
             dup = bpy.data.objects.new(o.name + "__abx", mesh)
@@ -1133,8 +1191,77 @@ class ExportCopies:
                 m = sl.material
                 if m and not analyze_material(m)["plain"] and not m.get("autobake_source"):
                     log.append(f"{o.name}: material '{m.name}' is not baked; exported with base values only")
+        if self.old_rig:
+            log.append(f"Baked with AutoBake < 0.9.2, so the GLB has to decimate them instead of using fewer "
+                       f"subdivision levels (rougher edges): {', '.join(self.old_rig[:6])}"
+                       f"{' ...' if len(self.old_rig) > 6 else ''} - re-bake them for a cleaner GLB")
         self.log[:] = list(dict.fromkeys(self.log))
         self.tris = sum(tri_count(m) for m in self.base)
+
+    def _like_base(self, me, base):
+        """Give a re-evaluated mesh the export state of its base mesh: same materials, bake UV only, cleaned."""
+        for i in range(min(len(me.materials), len(base.materials))):
+            me.materials[i] = base.materials[i]
+        if BAKE_UV in me.uv_layers:
+            for n in [l.name for l in me.uv_layers if l.name != BAKE_UV]:
+                me.uv_layers.remove(me.uv_layers[n])
+            me.uv_layers[BAKE_UV].active_render = True
+        if self.clean is not None:
+            self.clean(me)
+        return me
+
+    def _level(self, base, drop):
+        """Base mesh's object re-evaluated with `drop` fewer subdivision levels (cached)."""
+        k = (base.name, drop)
+        if k not in self.levels:
+            o = self.src[base.name]
+            subs = lowerable_subsurfs(o)
+            keep = [m.levels for m in subs]
+            try:
+                for m in subs:
+                    m.levels = max(0, m.levels - drop)
+                dg = self.context.evaluated_depsgraph_get()
+                dg.update()
+                me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True,
+                                                     depsgraph=dg)
+            finally:
+                for m, lv in zip(subs, keep):
+                    m.levels = lv
+                self.context.evaluated_depsgraph_get().update()
+            self.levels[k] = self._like_base(me, base)
+        else:
+            self._like_base(self.levels[k], base)  # materials may have been swapped since
+        return self.levels[k]
+
+    def _reduce(self, me, ratio):
+        """Fewer triangles, best shape first: drop subdivision levels (clean edges, round rims, exact material
+        borders) to the lowest level still above the target, then decimate only the small rest."""
+        target = ratio * tri_count(me)
+        src, n_lv = me, 0
+        o = self.src.get(me.name)
+        if o is not None:
+            n_lv = max((m.levels for m in lowerable_subsurfs(o)), default=0)
+        for drop in range(1, n_lv + 1):
+            cand = self._level(me, drop)
+            if tri_count(cand) < target:
+                break
+            src = cand
+        r = target / max(1, tri_count(src))
+        if r >= 0.98:
+            return src
+        k = (src.name, round(r, 4))
+        if k in self.decimated:
+            return self.decimated[k]
+        tmp = bpy.data.objects.new("__ab_dec", src)
+        self.context.scene.collection.objects.link(tmp)
+        mod = tmp.modifiers.new("Decimate", "DECIMATE")
+        mod.ratio = r
+        dg = self.context.evaluated_depsgraph_get()
+        dg.update()
+        low = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        bpy.data.objects.remove(tmp)
+        self.decimated[k] = fix_low_normals(self.context, low)
+        return self.decimated[k]
 
     def set_ratio(self, ratio):
         """Point every copy at a decimated version of its base mesh (ratio 1 = full detail)."""
@@ -1143,21 +1270,13 @@ class ExportCopies:
             if ratio >= 0.999 or not me.polygons:
                 swap[me.name] = me
                 continue
-            tmp = bpy.data.objects.new("__ab_dec", me)
-            self.context.scene.collection.objects.link(tmp)
-            mod = tmp.modifiers.new("Decimate", "DECIMATE")
-            mod.ratio = ratio
-            dg = self.context.evaluated_depsgraph_get()
-            dg.update()
-            low = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True,
-                                                  depsgraph=dg)
-            bpy.data.objects.remove(tmp)
-            swap[me.name] = fix_low_normals(self.context, low)
+            swap[me.name] = self._reduce(me, ratio)
         for (o, dup), b in zip(self.pairs, self.pair_base):
             dup.data = swap[b]
-        old, self.extra = self.extra, [m for m in swap.values() if m not in self.base]
+        keep = set(self.base) | set(self.levels.values()) | set(self.decimated.values())
+        old, self.extra = self.extra, [m for m in swap.values() if m not in keep]
         for m in old:
-            if m.users == 0:
+            if m.users == 0 and m not in keep:
                 bpy.data.meshes.remove(m)
         return sum(tri_count(m) for m in swap.values())
 
@@ -1202,7 +1321,7 @@ class ExportCopies:
     def free(self):
         for _, d in self.pairs:
             bpy.data.objects.remove(d)
-        for m in self.base + self.extra:
+        for m in self.base + self.extra + list(self.levels.values()) + list(self.decimated.values()):
             if m.name in bpy.data.meshes and m.users == 0:
                 bpy.data.meshes.remove(m)
 
@@ -1456,8 +1575,10 @@ def export_glb(context, s, ec, folder, name, log):
     biggest = max((max(i.size) for i in imgs), default=0)
     cap = int(s.glb_tex_size) or biggest
     size, geo_prev, last_pass = 0, None, False
+    dmats, dimgs = [], []
     for attempt in range(8):
         tris = ec.set_ratio(ratio)
+        bake_low_detail(context, ec, int(cap or biggest or 2048), s.margin, log, dmats, dimgs)
         swaps, scaled = [], []
         try:
             for img in mesh_images(ec.meshes()):
@@ -1504,6 +1625,11 @@ def export_glb(context, s, ec, folder, name, log):
         else:
             log.append(f"GLB still over {s.glb_target_mb:g} MB at minimum settings")
             break
+    ec.detail.clear()
+    for m in dmats:
+        bpy.data.materials.remove(m)
+    for img in dimgs:
+        bpy.data.images.remove(img)
     return fp, size
 
 
@@ -1735,26 +1861,151 @@ def check_amazon(fp, tri_limit, floor_dims, align="FLOOR"):
     return res
 
 
+def _bake_target(mat, img):
+    """Add an active image node (bake target) to a material; returns the node (remove it afterwards)."""
+    nt = mat.node_tree
+    t = nt.nodes.new("ShaderNodeTexImage")
+    t.image = img
+    for n in nt.nodes:
+        n.select = False
+    t.select = True
+    nt.nodes.active = t
+    return t
+
+
+def _bake_one(context, ob, space, margin):
+    sc = context.scene
+    for o in sc.objects:
+        o.select_set(False)
+    ob.select_set(True)
+    context.view_layer.objects.active = ob
+    bpy.ops.object.bake(type="NORMAL", normal_space=space, normal_r="POS_X", normal_g="POS_Y", normal_b="POS_Z",
+                        use_selected_to_active=False, margin=margin, margin_type="EXTEND", use_clear=True,
+                        target="IMAGE_TEXTURES")
+
+
+def bake_low_detail(context, ec, size, margin, log, mats, imgs):
+    """High-to-low: give every reduced GLB mesh a normal map made FROM its full-detail mesh, so the lighter mesh
+    shades like the original (round magnet domes, soft rims, brushed detail, no facets).
+    No ray casting (rays hit the wrong layer on stacked parts like a clear coat over a magnet): full and reduced
+    mesh share one bake-UV layout, so 1) the full mesh's shading normal (its normal maps included) is baked per
+    texel in object space, 2) the reduced mesh shades with exactly that normal and bakes it into its own tangent
+    space. Only meshes with an AutoBake UV qualify. New materials / images are appended to mats / imgs."""
+    sc = context.scene
+    todo = {}
+    for (o, d), b in zip(ec.pairs, ec.pair_base):
+        base = bpy.data.meshes.get(b)
+        if d.data is not base and base is not None and BAKE_UV in d.data.uv_layers and BAKE_UV in base.uv_layers:
+            todo[d.data] = base
+    if not todo:
+        return 0
+    sc.render.engine = "CYCLES"
+    sc.cycles.samples = 4
+    if hasattr(sc.cycles, "use_adaptive_sampling"):
+        sc.cycles.use_adaptive_sampling = False
+    done = 0
+    for low, base in todo.items():
+        key = (low.name, size, tuple(m.name if m else "" for m in base.materials))
+        if key not in ec.detail:
+            label = ec.src[base.name].name
+            hi_img = bpy.data.images.new(f"__ab_hiN_{label}", size, size, alpha=False, float_buffer=True)
+            hi_img.colorspace_settings.name = "Non-Color"
+            img = bpy.data.images.new(f"{label}_DetailNormal", size, size, alpha=False)
+            img.colorspace_settings.name = "Non-Color"
+            imgs.append(img)
+            hi_o = bpy.data.objects.new("__ab_hi", base)
+            lo_o = bpy.data.objects.new("__ab_lo", low)
+            sc.collection.objects.link(hi_o)
+            sc.collection.objects.link(lo_o)
+            temp, copies, wire = [], [], []
+            try:
+                # 1) full detail -> object-space normals, per texel of the shared bake UV
+                for m in {m for m in base.materials if m is not None}:
+                    temp.append((m, _bake_target(m, hi_img)))
+                _bake_one(context, hi_o, "OBJECT", margin)
+                for m, t in temp:
+                    m.node_tree.nodes.remove(t)
+                temp = []
+                # 2) reduced mesh shades with exactly that normal -> bake it in its own tangent space
+                for m in base.materials:
+                    c = m.copy() if m is not None else None
+                    copies.append(c)
+                    if c is None:
+                        continue
+                    mats.append(c)
+                    nt, p = c.node_tree, find_principled(c)
+                    if p is not None:
+                        for l in list(p.inputs["Normal"].links):
+                            nt.links.remove(l)
+                        uv = nt.nodes.new("ShaderNodeUVMap")
+                        uv.uv_map = BAKE_UV
+                        hn = nt.nodes.new("ShaderNodeTexImage")
+                        hn.image, hn.interpolation = hi_img, "Linear"
+                        nt.links.new(uv.outputs[0], hn.inputs["Vector"])
+                        ma = nt.nodes.new("ShaderNodeVectorMath")
+                        ma.operation = "MULTIPLY_ADD"
+                        ma.inputs[1].default_value = (2.0, 2.0, 2.0)
+                        ma.inputs[2].default_value = (-1.0, -1.0, -1.0)
+                        nt.links.new(hn.outputs["Color"], ma.inputs[0])
+                        # bake objects sit at the origin, so object space == world space. (A Vector Transform
+                        # node here gives wrong results while baking - measured, don't add one.)
+                        nt.links.new(ma.outputs[0], p.inputs["Normal"])
+                        wire.append((c, p, (uv, hn, ma)))
+                    _bake_target(c, img)
+                for i, c in enumerate(copies):
+                    if i < len(low.materials):
+                        low.materials[i] = c
+                _bake_one(context, lo_o, "TANGENT", margin)
+                img.pack()
+                for c, p, nodes in wire:  # final wiring: the baked tangent-space map
+                    nt = c.node_tree
+                    for n in nodes[1:]:
+                        nt.nodes.remove(n)
+                    t = nt.nodes.active
+                    nt.links.new(nodes[0].outputs[0], t.inputs["Vector"])
+                    nm = nt.nodes.new("ShaderNodeNormalMap")
+                    nm.uv_map = BAKE_UV
+                    nt.links.new(t.outputs["Color"], nm.inputs["Color"])
+                    nt.links.new(nm.outputs[0], p.inputs["Normal"])
+                ec.detail[key] = copies
+                done += 1
+            except RuntimeError as e:
+                log.append(f"GLB: detail bake skipped for {label} ({e})")
+                ec.detail[key] = list(base.materials)
+            finally:
+                for m, t in temp:
+                    m.node_tree.nodes.remove(t)
+                bpy.data.objects.remove(hi_o)
+                bpy.data.objects.remove(lo_o)
+                bpy.data.images.remove(hi_img)
+        for i, c in enumerate(ec.detail[key]):
+            if i < len(low.materials):
+                low.materials[i] = c
+    return done
+
+
 def amazon_prepare_meshes(ec, mapping, s):
     """Export copies only: remove degenerate faces / loose geometry (Amazon: no invalid triangles, edges,
-    vertices); squeeze UVs of flat-textured faces into 0-1 (Amazon: UVs inside one 0-1 atlas)."""
+    vertices); squeeze UVs of flat-textured faces into 0-1 (Amazon: UVs inside one 0-1 atlas). Also applied to
+    every reduced mesh made later (ec.clean)."""
     flat = {c for o, c in mapping.items()
             if not any(n.bl_idname == "ShaderNodeTexImage" for n in (o.node_tree.nodes if o.node_tree else []))}
-    degen = loose = 0
-    for me in ec.base:
+    count = [0, 0]
+
+    def clean(me):
         bm = bmesh.new()
         bm.from_mesh(me)
-        nf, nv = len(bm.faces), len(bm.verts)
+        nf = len(bm.faces)
         bmesh.ops.dissolve_degenerate(bm, dist=1e-7, edges=bm.edges[:])
-        lv = [v for v in bm.verts if not v.link_edges]
         le = [e for e in bm.edges if not e.link_faces]
-        loose += len(lv) + len(le)
+        lv = [v for v in bm.verts if not v.link_edges]
+        count[1] += len(lv) + len(le)
         if le:
             bmesh.ops.delete(bm, geom=le, context="EDGES")
         lv = [v for v in bm.verts if not v.link_edges]
         if lv:
             bmesh.ops.delete(bm, geom=lv, context="VERTS")
-        degen += max(0, nf - len(bm.faces))
+        count[0] += max(0, nf - len(bm.faces))
         uvl = bm.loops.layers.uv.active
         if uvl is not None and flat:
             flat_idx = {i for i, m in enumerate(me.materials) if m in flat}
@@ -1766,6 +2017,11 @@ def amazon_prepare_meshes(ec, mapping, s):
         bm.to_mesh(me)
         bm.free()
         me.update()
+
+    for me in ec.base:
+        clean(me)
+    degen, loose = count
+    ec.clean = clean
     return [("PASS", "mesh cleaned: " + (f"{degen} degenerate faces / {loose} loose elements removed"
                                          if degen or loose else "no degenerate faces or loose geometry"))]
 
@@ -1810,6 +2066,7 @@ def export_glb_amazon(context, s, ec, folder, name, log):
 
     def release():
         ec.set_ratio(1.0)
+        ec.detail.clear()
         ec.use_materials({c: o for o, c in mapping.items()})
         for m in mats:
             if m.name in bpy.data.materials:
@@ -1840,6 +2097,9 @@ def export_glb_amazon(context, s, ec, folder, name, log):
                 ec.set_ratio(r)
                 tris = ec.total_tris()
             ratio = r
+            nd = bake_low_detail(context, ec, size, max(4, s.margin * size // 2048), [], mats, imgs)
+            if nd and attempt == 1:
+                log.append(f"GLB: full-detail surface baked into the normal map of {nd} reduced part(s)")
             ec_uvs = uv_ranges(ec)
             ec.select()
             with ec:

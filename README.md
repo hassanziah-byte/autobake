@@ -1,4 +1,4 @@
-# AutoBake (0.9.1-alpha)
+# AutoBake (0.9.2-alpha)
 
 Bake procedural materials to textures, check them live in the viewport, then export an FBX for C4D and/or a lightweight GLB.
 
@@ -6,13 +6,13 @@ Bake procedural materials to textures, check them live in the viewport, then exp
 
 **Drag this link into any Blender 5.3+ window:**
 
-[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.1%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.1-alpha/autobake-0.9.1-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
+[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.2%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.2-alpha/autobake-0.9.2-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
 
-or this text link: **[AutoBake 0.9.1 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.1-alpha/autobake-0.9.1-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
+or this text link: **[AutoBake 0.9.2 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.2-alpha/autobake-0.9.2-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
 
 > **First install: drag & drop twice.** The first drop asks to add the AutoBake repository (and to allow online access if it's off); accept it. Drag the link in again and click **Install**. After that, Blender shows updates for AutoBake like any other extension.
 
-Manual install: download `autobake-0.9.1-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
+Manual install: download `autobake-0.9.2-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
 
 **Where:** 3D Viewport › Sidebar (N) › **AutoBake**. Save the .blend first, because the default folders sit next to it.
 
@@ -62,7 +62,7 @@ AutoBake_Export/
 
   | Amazon rule (General 3D guidelines) | What AutoBake does |
   |---|---|
-  | ≤ 200K triangles | All copies are counted; the export copy is decimated until it fits |
+  | ≤ 200K triangles | All copies are counted; the export copy is reduced until it fits (see *How the GLB gets lighter*) |
   | Textures square, power of two, 2K–4K, PNG/JPG | Every texture is resized to 2K (or 4K) |
   | PBR metal-rough with BaseColor, Metallic and Roughness maps | Flat values, including plain materials, become flat textures (export only) |
   | Transparency in the BaseColor alpha | Done when baking |
@@ -77,7 +77,14 @@ AutoBake_Export/
 
   **Limit Size** (default 5 MB, JPEG quality 85, Draco on): if the Amazon GLB is over the limit, it retries with lower JPEG quality (down to 60), then Draco, then 4K → 2K textures, then fewer triangles. Textures never go below Amazon's 2K minimum.
 
-  **Shading on reduced meshes:** reduction leaves long fan triangles, which smooth shading turns into dark wedges across flat faces (e.g. from a hole to a corner). The reduced copy gets edges sharper than 70° split, plus face-area weighted normals. In testing, pixels more than 10% off went from 1.78% to 0.23% on a flat link with a hole, and from 3.91% to 1.35% on a rounded link.
+  **How the GLB gets lighter (any product):**
+  1. **Fewer subdivision levels first.** Parts with a Subdivision modifier are re-evaluated at the lowest level that still has at least the triangle budget, then decimated only for the small rest. Edges, holes and material borders stay where the model has them, so there are no sawtooth rims. (Decimating the full-detail mesh made material borders about 10% longer from zig-zagging in `tests/verify_glb_reduction.py`; this keeps them within ~1-2%.)
+  2. **High-to-low normal bake.** Each reduced part gets its own normal map baked from its full-detail version, so it shades like the original: round magnet domes, soft rims, brushed detail. No ray casting is used (rays hit the wrong layer on stacked parts such as a clear coat over a magnet): full and reduced mesh share one bake-UV layout, so the full mesh's normal is baked per texel and converted into the reduced mesh's tangent space. Checked: with an identical mesh it reproduces the original normal map.
+  3. Parts without Subdivision are decimated as before.
+
+  Parts baked with AutoBake older than 0.9.2 that have Mirror/Array **and** Subdivision keep their bake UV after Subdivision, so the GLB has to decimate them; the export log names them. **Re-bake those parts once** to get the clean result.
+
+  **Shading on decimated meshes:** reduction leaves long fan triangles, which smooth shading turns into dark wedges across flat faces (e.g. from a hole to a corner). The reduced copy gets edges sharper than 70° split, plus face-area weighted normals. In testing, pixels more than 10% off went from 1.78% to 0.23% on a flat link with a hole, and from 3.91% to 1.35% on a rounded link.
 
   Source: Amazon's *General 3D guidelines*. Category-specific guides can add rules. Amazon requires the [Khronos glTF-Validator](https://github.khronos.org/glTF-Validator), so run it before uploading. Not checked: "UV space maximized", and that the model matches the detail-page photos.
 - **GLB, profile "Web / 360 viewer"**: smallest file, for your own site.
@@ -94,7 +101,7 @@ AutoBake_Export/
 - Glass keeps one flat transmission value; a *map* driving transmission isn't baked (warning). Shader node groups bake as grey; ungroup them first (warning).
 - Fresnel, Layer Weight and Camera coordinates are view-dependent.
 - Glow on top of fully transparent areas fades with the surface.
-- **Mirror / Array / Geometry Nodes / Screw objects:** the bake UV is unwrapped on the final shape after all modifiers, so mirrored or arrayed copies each get their own pixels. An **"AutoBake UV"** modifier is added at the end of the stack, with a hidden helper mesh in the "AutoBake Data" collection; leave both alone. Your modifiers stay live, but **re-bake after changing the mesh or modifiers**. Clear Bake removes the modifier and the helper mesh.
+- **Mirror / Array / Geometry Nodes / Screw objects:** the bake UV is unwrapped on the shape after the modifiers that make copies, so mirrored or arrayed copies each get their own pixels. An **"AutoBake UV"** modifier is added right after the last Mirror/Array/GN modifier (before Subdivision, Curve and deforms, which carry the UV along, the same as unwrapping the cage before subdividing), with a hidden helper mesh in the "AutoBake Data" collection; leave both alone. Your modifiers stay live, but **re-bake after changing the mesh or modifiers**. Clear Bake removes the modifier and the helper mesh.
 - The Triangle Budget counts unique meshes, so a chain of 30 identical links counts as one link.
 - Untested in Cinema 4D so far.
 
@@ -104,5 +111,6 @@ AutoBake_Export/
 - `tests/verify_modifiers.py`: Mirror + Subdivision + Curve bake (the magnetic-bracelet case).
 - `python tests/verify_c4d_matrix.py [--random N] [package…]`: runs the C4D script on ~2,000 generated C4D scene layouts (instances, renamed/nested objects, importer tags, face-count changes, re-runs) against real and random packages, checking every part's faces.
 - `tests/verify_progress_ui.py`: opens a real Blender window; checks modal progress, Esc cancel and modal export. Run without `-b`, with `--enable-event-simulate`.
+- `./run_blender.sh tests/verify_glb_reduction.py -- <out>`: GLB reduction on a subdivided part with holes and inserts: rig before Subdivision, clean material borders vs. decimate-only, high-to-low normal bake self-check.
 - `./release.sh` builds `dist/autobake-<version>.zip` + `dist/index.json`; attach both to the GitHub release `v<version>` (the newest release must carry `index.json` for update checks).
 - `run_blender.sh` uses an isolated Blender profile (set `BLENDER_EXE` if `blender` is not on PATH).
