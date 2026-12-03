@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "autobake"
+version = "0.9.1-alpha"
+name = "AutoBake"
+tagline = "One-click bake of procedural materials to FBX/GLB-ready textures"
+maintainer = "hassanziah-byte"
+type = "add-on"
+
+blender_version_min = "5.3.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+tags = ["Bake", "Material", "Import-Export"]
+
+[permissions]
+files = "Write baked textures and FBX/GLB files to the output folder"

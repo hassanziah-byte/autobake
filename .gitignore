@@ -1,0 +1,14 @@
+# headless Blender profiles (see run_blender.sh)
+.blender_isolated/
+.blender_isolated_net/
+# build output
+dist/
+*.blend1
+__pycache__/
+.test_out*/
+.test_*/
+.test_ui_log.txt
+.blender_isolated_reinst/
+# internal reference documents (kept local)
+docs/
+.test_ui_log*.txt
