@@ -2,7 +2,18 @@
 
 Bake procedural materials to textures, check them live in the viewport, then export an FBX for C4D and/or a lightweight GLB.
 
-**Install:** Blender 5.3 → Edit › Preferences › Get Extensions › ⌄ › Install from Disk → `dist/autobake-0.9.1-alpha.zip`. Uninstall older versions first.
+## Install
+
+**Drag this link into any Blender 5.3+ window:**
+
+[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.1%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.1-alpha/autobake-0.9.1-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
+
+or this text link: **[AutoBake 0.9.1 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.1-alpha/autobake-0.9.1-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
+
+> **First install: drag & drop twice.** The first drop asks to add the AutoBake repository (and to allow online access if it's off); accept it. Drag the link in again and click **Install**. After that, Blender shows updates for AutoBake like any other extension.
+
+Manual install: download `autobake-0.9.1-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
+
 **Where:** 3D Viewport › Sidebar (N) › **AutoBake**. Save the .blend first, because the default folders sit next to it.
 
 ## Progress
@@ -93,4 +104,5 @@ AutoBake_Export/
 - `tests/verify_modifiers.py`: Mirror + Subdivision + Curve bake (the magnetic-bracelet case).
 - `python tests/verify_c4d_matrix.py [--random N] [package…]`: runs the C4D script on ~2,000 generated C4D scene layouts (instances, renamed/nested objects, importer tags, face-count changes, re-runs) against real and random packages, checking every part's faces.
 - `tests/verify_progress_ui.py`: opens a real Blender window; checks modal progress, Esc cancel and modal export. Run without `-b`, with `--enable-event-simulate`.
+- `./release.sh` builds `dist/autobake-<version>.zip` + `dist/index.json`; attach both to the GitHub release `v<version>` (the newest release must carry `index.json` for update checks).
 - `run_blender.sh` uses an isolated Blender profile (set `BLENDER_EXE` if `blender` is not on PATH).
