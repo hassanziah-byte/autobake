@@ -1,4 +1,4 @@
-# AutoBake (0.9.2-alpha)
+# AutoBake (0.9.3-alpha)
 
 Bake procedural materials to textures, check them live in the viewport, then export an FBX for C4D and/or a lightweight GLB.
 
@@ -6,13 +6,13 @@ Bake procedural materials to textures, check them live in the viewport, then exp
 
 **Drag this link into any Blender 5.3+ window:**
 
-[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.2%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.2-alpha/autobake-0.9.2-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
+[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.3%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.3-alpha/autobake-0.9.3-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
 
-or this text link: **[AutoBake 0.9.2 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.2-alpha/autobake-0.9.2-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
+or this text link: **[AutoBake 0.9.3 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.3-alpha/autobake-0.9.3-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
 
 > **First install: drag & drop twice.** The first drop asks to add the AutoBake repository (and to allow online access if it's off); accept it. Drag the link in again and click **Install**. After that, Blender shows updates for AutoBake like any other extension.
 
-Manual install: download `autobake-0.9.2-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
+Manual install: download `autobake-0.9.3-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
 
 **Where:** 3D Viewport › Sidebar (N) › **AutoBake**. Save the .blend first, because the default folders sit next to it.
 
@@ -82,7 +82,7 @@ AutoBake_Export/
   2. **High-to-low normal bake.** Each reduced part gets its own normal map baked from its full-detail version, so it shades like the original: round magnet domes, soft rims, brushed detail. No ray casting is used (rays hit the wrong layer on stacked parts such as a clear coat over a magnet): full and reduced mesh share one bake-UV layout, so the full mesh's normal is baked per texel and converted into the reduced mesh's tangent space. Checked: with an identical mesh it reproduces the original normal map.
   3. Parts without Subdivision are decimated as before.
 
-  Parts baked with AutoBake older than 0.9.2 that have Mirror/Array **and** Subdivision keep their bake UV after Subdivision, so the GLB has to decimate them; the export log names them. **Re-bake those parts once** to get the clean result.
+  Parts baked with AutoBake older than 0.9.2 that have Mirror/Array **and** Subdivision keep their bake UV after Subdivision, which would force the GLB to decimate them. Since 0.9.3 the export fixes this automatically (**Update old bakes**, on by default): it first re-bakes those parts into the same texture folder at the same resolution, so every export gets the clean result. Parts that can't be updated (original materials or texture folder missing) are named in the export log.
 
   **Shading on decimated meshes:** reduction leaves long fan triangles, which smooth shading turns into dark wedges across flat faces (e.g. from a hole to a corner). The reduced copy gets edges sharper than 70° split, plus face-area weighted normals. In testing, pixels more than 10% off went from 1.78% to 0.23% on a flat link with a hole, and from 3.91% to 1.35% on a rounded link.
 

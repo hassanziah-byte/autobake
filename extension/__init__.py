@@ -440,6 +440,11 @@ class AUTOBAKE_Settings(bpy.types.PropertyGroup):
     glb_draco: BoolProperty(name="Draco mesh compression", default=True,
                             description="Shrinks geometry a lot, but not every viewer or marketplace accepts "
                                         "Draco GLBs - check the platform's 3D spec before uploading")
+    refresh_old_bakes: BoolProperty(
+        name="Update old bakes", default=True,
+        description="Before exporting, re-bake parts baked with an older AutoBake (bake UV after Subdivision) into "
+                    "the same texture folder, so the GLB can use clean lower subdivision levels instead of "
+                    "jagged decimation")
 
 
 # ------------------------------------------------------------------------------------------------ core bake
@@ -722,6 +727,37 @@ def lowerable_subsurfs(obj):
     md = obj.modifiers.get(GN_MOD)
     start = list(obj.modifiers).index(md) + 1 if md is not None else 0
     return [m for m in list(obj.modifiers)[start:] if m.type == "SUBSURF" and m.show_viewport and m.levels > 0]
+
+
+def outdated_bake(obj):
+    """Baked with AutoBake < 0.9.2: the bake-UV rig sits after a Subdivision that follows the last copy modifier,
+    so the GLB can't lower that Subdivision (the bake UV was unwrapped on the subdivided mesh). A re-bake fixes it.
+    A Subdivision *before* Mirror/Array is not counted: no bake can move the rig in front of it."""
+    if obj.type != "MESH":
+        return False
+    md = obj.modifiers.get(GN_MOD)
+    if md is None:
+        return False
+    mods = list(obj.modifiers)
+    return any(m.type == "SUBSURF" and m.show_viewport and m.levels > 0
+               for m in mods[rig_index(obj):mods.index(md)])
+
+
+def bake_location(obj):
+    """(texture folder, part folder name, resolution) of an existing bake, read from its saved texture files
+    (<Texture Folder>/<Part>/<Part>_<Map>.png)."""
+    for sl in obj.material_slots:
+        m = sl.material
+        if m is None or not m.get("autobake_source") or m.node_tree is None:
+            continue
+        for n in m.node_tree.nodes:
+            img = getattr(n, "image", None)
+            if n.bl_idname == "ShaderNodeTexImage" and img is not None and img.filepath:
+                path = bpy.path.abspath(img.filepath, library=img.library)
+                part_dir = os.path.dirname(path)
+                if os.path.isdir(part_dir):
+                    return os.path.dirname(part_dir), os.path.basename(part_dir), str(img.size[0])
+    return None, None, None
 
 
 def remove_uv_rig(obj):
@@ -1176,9 +1212,7 @@ class ExportCopies:
                     mesh.uv_layers[BAKE_UV].active_render = True
                 self.base.append(mesh)
                 self.src[mesh.name] = o
-                md = o.modifiers.get(GN_MOD)
-                if md is not None and any(m.type == "SUBSURF" and m.show_viewport for m in
-                                          list(o.modifiers)[:list(o.modifiers).index(md)]):
+                if outdated_bake(o):
                     self.old_rig.append(o.name)
                 if key is not None:
                     self.cache[key] = mesh
@@ -2260,10 +2294,58 @@ def bake_job(s, tex_dir, objs, sel, log, out):
                     g.close()  # on cancel: runs bake_steps' cleanup (original materials back, temp data removed)
 
 
+def refresh_old_bakes(s, objs, log):
+    """Re-bake parts whose bake predates 0.9.2 (see outdated_bake), into the folder and at the resolution of their
+    existing textures. Yields (fraction, label)."""
+    todo, seen = [], set()
+    for o in objs:
+        if o.type == "MESH" and o.data not in seen and outdated_bake(o):
+            seen.add(o.data)
+            todo.append(o)
+    groups = {}
+    for o in todo:
+        gone = missing_originals(o)
+        where, part_name, res = bake_location(o)
+        if part_name and safe_name(o.name) != part_name:  # bake the twin the textures are named after
+            o = next((x for x in bpy.context.scene.objects if x.type == "MESH" and x.data == o.data
+                      and safe_name(x.name) == part_name and outdated_bake(x)), o)
+        if gone or where is None:
+            why = f"original material(s) missing: {', '.join(gone)}" if gone else "its texture folder is missing"
+            log.append(f"{o.name}: baked with an older AutoBake but can't be updated ({why}) - the GLB decimates it")
+            continue
+        groups.setdefault((where, res), []).append(o)
+    if not groups:
+        return
+    n_all, k, keep = sum(len(v) for v in groups.values()), 0, s.resolution
+    try:
+        for (where, res), part in groups.items():
+            if res in ("1024", "2048", "4096"):
+                s.resolution = res
+            sub, got = [], {"done": 0}
+            for f, label in bake_job(s, where, part, part, sub, got):
+                yield (k + f * len(part)) / n_all, f"updating old bake - {label}"
+            k += len(part)
+            log += [l for l in sub if any(w in l for w in WARN_WORDS)]
+            log.append(f"Updated {got['done']} part(s) baked with an older AutoBake ({', '.join(o.name for o in part[:4])}"
+                       f"{' ...' if len(part) > 4 else ''}) - textures re-saved in {where}")
+    finally:
+        s.resolution = keep
+
+
 def export_job(s, root, objs, name, log, out):
     ctx = bpy.context
     fbx_dir = os.path.join(root, "FBX", name)
     glb_dir = os.path.join(root, "GLB")
+    lo = 0.0
+    if s.refresh_old_bakes and s.export_glb and any(outdated_bake(o) for o in objs):
+        lo = 0.45
+        for f, label in refresh_old_bakes(s, objs, log):
+            yield lo * f, label
+    for f, label in _export_steps(ctx, s, objs, name, log, out, fbx_dir, glb_dir):
+        yield lo + (1.0 - lo) * f, label
+
+
+def _export_steps(ctx, s, objs, name, log, out, fbx_dir, glb_dir):
     with _SceneState(ctx):
         yield 0.02, "preparing export copies"
         ec = ExportCopies(bpy.context, objs, log)
@@ -2664,6 +2746,7 @@ class AUTOBAKE_PT_export(bpy.types.Panel):
                 sub.enabled = s.glb_jpeg
                 sub.prop(s, "jpeg_quality")
                 box.prop(s, "glb_draco")
+                box.prop(s, "refresh_old_bakes")
                 col = box.column(align=True)
                 col.scale_y = 0.75
                 col.label(text="Rules: Amazon General 3D guidelines.", icon="INFO")
@@ -2688,6 +2771,7 @@ class AUTOBAKE_PT_export(bpy.types.Panel):
             row.prop(s, "glb_target_mb")
             row.prop(s, "glb_auto_fit", text="Auto-fit")
             box.prop(s, "glb_draco")
+            box.prop(s, "refresh_old_bakes")
             if s.glb_draco:
                 box.label(text="Check the platform accepts Draco", icon="ERROR")
 

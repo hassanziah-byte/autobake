@@ -165,6 +165,20 @@ else:
     if d.mean() > 0.02:
         problems.append(f"detail bake does not reproduce the original normals (mean diff {d.mean():.3f})")
 
+# --- 4. a bake from AutoBake < 0.9.2 (rig after Subdivision) must be updated automatically on export
+ec.free()
+ob.modifiers.move(list(ob.modifiers).index(ob.modifiers[ab.GN_MOD]), len(ob.modifiers) - 1)
+if not ab.outdated_bake(ob):
+    problems.append("old-style bake (rig after Subdivision) not detected")
+probe = bpy.data.objects.new("SubFirst", ob.data.copy())  # Subdivision before Mirror: no re-bake can help
+sc.collection.objects.link(probe)
+probe.modifiers.new("Subdivision", "SUBSURF").levels = 1
+probe.modifiers.new("Mirror", "MIRROR")
+probe.modifiers.new(ab.GN_MOD, "NODES")
+if ab.outdated_bake(probe):
+    problems.append("Subdivision before Mirror flagged as outdated (would re-bake on every export)")
+bpy.data.objects.remove(probe)
+
 # --- full export at a tight limit must run end to end and pass the triangle check
 s.export_fbx, s.export_glb, s.glb_profile, s.amazon_tris = False, True, "AMAZON", 3000
 s.amazon_align, s.amazon_size_cap = "NONE", False
@@ -176,6 +190,17 @@ if not any("normal map of 1 reduced" in l for l in elog):
     problems.append("export did not bake the detail normal map")
 if not any("check PASS" in l and "triangles" in l for l in elog):
     problems.append("triangle check did not pass")
+mods = [m.name for m in ob.modifiers]
+R["after_export_modifiers"] = mods
+if not any("Updated 1 part(s) baked with an older AutoBake" in l for l in elog):
+    problems.append("old bake was not updated on export")
+if mods.index(ab.GN_MOD) > mods.index("Subdivision"):
+    problems.append(f"rig still after Subdivision after export: {mods}")
+if any("Baked with AutoBake < 0.9.2" in l for l in elog):
+    problems.append("export still used the old decimate path after updating the bake")
+R["export"] += [l for l in elog if "Updated" in l]
+if os.path.isdir(os.path.join(OUT, "tex", "Plate", "Plate")):
+    problems.append("updated bake went into a nested folder instead of replacing the old textures")
 
 R["problems"] = problems
 print(json.dumps(R, indent=1, default=str))
