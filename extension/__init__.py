@@ -1693,29 +1693,142 @@ def _png_solid(w, h, rgba):
     return PNG_SIG + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
 
 
-def shrink_flat_images(fp):
-    """In a written GLB, re-encode every single-colour texture (plain materials baked to flat maps) as a tiny lossless
-    PNG of the same size: a flat 2K JPEG still costs ~70 KB, the PNG a few KB, and the saved space lets the size cap
-    keep a higher JPEG quality for the textures with real detail. Returns the bytes saved."""
-    import struct, tempfile
+def _glb_read(fp):
+    """(json, list of bufferView bytes) of a .glb, or None."""
+    import struct
     with open(fp, "rb") as f:
         data = f.read()
     if data[:4] != b"glTF":
-        return 0
+        return None
     jlen = struct.unpack_from("<I", data, 12)[0]
     gl = json.loads(data[20:20 + jlen])
     off = 20 + jlen
     blen = struct.unpack_from("<I", data, off)[0]
     bin_ = data[off + 8:off + 8 + blen]
-    views = gl.get("bufferViews", [])
+    views = [bin_[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]] for v in gl.get("bufferViews", [])]
+    return gl, views
+
+
+def _glb_write(fp, gl, views):
+    """Write a .glb from json + bufferView bytes (offsets rebuilt, 4-byte aligned). Returns the file size."""
+    import struct
+    out = bytearray()
+    for v, chunk in zip(gl.get("bufferViews", []), views):
+        while len(out) % 4:
+            out.append(0)
+        v["byteOffset"], v["byteLength"] = len(out), len(chunk)
+        out += chunk
+    while len(out) % 4:
+        out.append(0)
+    if gl.get("buffers"):
+        gl["buffers"][0]["byteLength"] = len(out)
+    js = json.dumps(gl, separators=(",", ":")).encode()
+    js += b" " * (-len(js) % 4)
+    body = struct.pack("<I", len(js)) + b"JSON" + js + struct.pack("<I", len(out)) + b"BIN" + bytes([0]) + bytes(out)
+    blob = b"glTF" + struct.pack("<II", 2, 12 + len(body)) + body
+    with open(fp, "wb") as f:
+        f.write(blob)
+    return len(blob)
+
+
+def _normal_images(gl):
+    return {gl["textures"][m["normalTexture"]["index"]]["source"] for m in gl.get("materials", [])
+            if "normalTexture" in m and m["normalTexture"].get("index") is not None}
+
+
+def _jpeg_blockiness(raw):
+    """How much stronger pixel steps are on JPEG's 8-pixel block edges than inside the blocks (1.0 = no blocks)."""
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    img = None
+    try:
+        with open(path, "wb") as f:
+            f.write(raw)
+        img = bpy.data.images.load(path)
+        img.colorspace_settings.name = "Non-Color"
+        w, h = img.size
+        if w < 16 or h < 16:
+            return 1.0
+        px = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(px)
+        g = px.reshape(h, w, 4)[:, :, :3].mean(2)
+        dx = np.abs(np.diff(g, axis=1))
+        edge = (np.arange(dx.shape[1]) % 8) == 7
+        return float(dx[:, edge].mean() / max(float(dx[:, ~edge].mean()), 1e-7))
+    finally:
+        if img is not None:
+            bpy.data.images.remove(img)
+        os.remove(path)
+
+
+BLOCKY = 1.3  # block-edge ratio above which a normal map gets the high-quality version
+
+
+def splice_normal_maps(fp, donor):
+    """Replace the normal-map images of GLB `fp` that came out blocky with those of `donor` (the same export at
+    high JPEG quality). Smooth normal maps hold very gentle gradients: JPEG below ~q98 turns them into 8x8 blocks
+    that polished metal shows clearly (colour / roughness maps and noisy normal maps look fine at much lower
+    quality, so they keep the small version). Returns the number of images swapped."""
+    a, b = _glb_read(fp), _glb_read(donor)
+    if a is None or b is None:
+        return 0
+    (gl, views), (gl2, views2) = a, b
+    ims, ims2 = gl.get("images", []), gl2.get("images", [])
+    n = 0
+    for i in _normal_images(gl):
+        if i < len(ims) and i < len(ims2) and ims[i].get("name") == ims2[i].get("name") \
+                and "bufferView" in ims[i] and "bufferView" in ims2[i] \
+                and ims[i].get("mimeType") == "image/jpeg" and _jpeg_blockiness(views[ims[i]["bufferView"]]) > BLOCKY:
+            views[ims[i]["bufferView"]] = views2[ims2[i]["bufferView"]]
+            ims[i]["mimeType"] = ims2[i].get("mimeType", ims[i].get("mimeType"))
+            n += 1
+    if n:
+        _glb_write(fp, gl, views)
+    return n
+
+
+NORMAL_JPEG_Q = 98  # measured: 8x8 block edges ~1.1x (none) at 98, ~2x at 95, ~3x at 90
+
+
+def export_gltf_glb(fp, quality, jpeg, draco, **extra):
+    """Write the selection as GLB; normal maps always at NORMAL_JPEG_Q, single-colour maps as tiny PNGs."""
+    kw = dict(filepath=fp, export_format="GLB", use_selection=True, export_apply=True,
+              export_image_format="JPEG" if jpeg else "AUTO", export_jpeg_quality=quality,
+              export_image_quality=quality, export_draco_mesh_compression_enable=draco, export_animations=False,
+              use_active_scene=True)
+    kw.update(extra)
+    bpy.ops.export_scene.gltf(**op_kwargs(bpy.ops.export_scene.gltf, **kw))
+    if jpeg and quality < NORMAL_JPEG_Q:
+        hi = fp[:-4] + "__ab_hq.glb"
+        try:
+            kw.update(filepath=hi, export_jpeg_quality=NORMAL_JPEG_Q, export_image_quality=NORMAL_JPEG_Q,
+                      export_draco_mesh_compression_enable=False)
+            bpy.ops.export_scene.gltf(**op_kwargs(bpy.ops.export_scene.gltf, **kw))
+            splice_normal_maps(fp, hi)
+        finally:
+            if os.path.exists(hi):
+                os.remove(hi)
+    shrink_flat_images(fp)
+
+
+def shrink_flat_images(fp):
+    """In a written GLB, re-encode every single-colour texture (plain materials baked to flat maps) as a tiny lossless
+    PNG of the same size: a flat 2K JPEG still costs ~70 KB, the PNG a few KB, and the saved space lets the size cap
+    keep a higher JPEG quality for the textures with real detail. Returns the bytes saved."""
+    import tempfile
+    r = _glb_read(fp)
+    if r is None:
+        return 0
+    gl, views = r
+    before = os.path.getsize(fp)
     new = {}
     tmpdir = tempfile.mkdtemp(prefix="ab_glb_")
     try:
         for i, im in enumerate(gl.get("images", [])):
             if "bufferView" not in im or im.get("mimeType") not in ("image/jpeg", "image/png"):
                 continue
-            v = views[im["bufferView"]]
-            raw = bin_[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]]
+            raw = views[im["bufferView"]]
             if len(raw) < 16384:
                 continue  # already tiny
             path = os.path.join(tmpdir, f"{i}.{'jpg' if im['mimeType'] == 'image/jpeg' else 'png'}")
@@ -1730,36 +1843,20 @@ def shrink_flat_images(fp):
                 px = np.empty(w * h * 4, np.float32)
                 img.pixels.foreach_get(px)
                 px = px.reshape(-1, 4)
-                lo, hi = px.min(0), px.max(0)
-                if float((hi - lo).max()) > 3.0 / 255.0:
+                if float((px.max(0) - px.min(0)).max()) > 3.0 / 255.0:
                     continue  # real texture detail
                 rgba = tuple(int(round(c * 255)) for c in px.mean(0))
-                new[im["bufferView"]] = (i, _png_solid(w, h, rgba))
+                new[i] = _png_solid(w, h, rgba)
             finally:
                 bpy.data.images.remove(img)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
     if not new:
         return 0
-    out, nb = bytearray(), 0
-    for k, v in enumerate(views):
-        chunk = new[k][1] if k in new else bin_[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]]
-        while len(out) % 4:
-            out.append(0)
-        v["byteOffset"], v["byteLength"] = len(out), len(chunk)
-        out += chunk
-    while len(out) % 4:
-        out.append(0)
-    for i, _png in new.values():
+    for i, png in new.items():
+        views[gl["images"][i]["bufferView"]] = png
         gl["images"][i]["mimeType"] = "image/png"
-    gl["buffers"][0]["byteLength"] = len(out)
-    js = json.dumps(gl, separators=(",", ":")).encode()
-    js += b" " * (-len(js) % 4)
-    body = struct.pack("<I", len(js)) + b"JSON" + js + struct.pack("<I", len(out)) + b"BIN\x00" + bytes(out)
-    blob = b"glTF" + struct.pack("<II", 2, 12 + len(body)) + body
-    with open(fp, "wb") as f:
-        f.write(blob)
-    return len(data) - len(blob)
+    return before - _glb_write(fp, gl, views)
 
 
 def export_glb(context, s, ec, folder, name, log):
@@ -1794,13 +1891,7 @@ def export_glb(context, s, ec, folder, name, log):
                                     swaps.append((n, img))
             ec.select()
             with ec:
-                bpy.ops.export_scene.gltf(**op_kwargs(
-                    bpy.ops.export_scene.gltf, filepath=fp, export_format="GLB", use_selection=True,
-                    export_apply=True, export_image_format="JPEG" if s.glb_jpeg else "AUTO",
-                    export_jpeg_quality=s.jpeg_quality, export_image_quality=s.jpeg_quality,
-                    export_draco_mesh_compression_enable=s.glb_draco, export_animations=False,
-                    use_active_scene=True))
-            shrink_flat_images(fp)
+                export_gltf_glb(fp, s.jpeg_quality, s.glb_jpeg, s.glb_draco)
         finally:
             for n, img in swaps:
                 n.image = img
@@ -2305,17 +2396,13 @@ def export_glb_amazon(context, s, ec, folder, name, log):
             ec_uvs = uv_ranges(ec)
             ec.select()
             with ec:
-                bpy.ops.export_scene.gltf(**op_kwargs(
-                    bpy.ops.export_scene.gltf, filepath=fp, export_format="GLB", use_selection=True,
-                    export_apply=True, export_image_format="JPEG" if jpeg else "AUTO",
-                    export_jpeg_quality=quality, export_image_quality=quality,
-                    export_draco_mesh_compression_enable=draco, export_animations=False,
-                    export_cameras=False, export_lights=False, export_extras=False, export_yup=True,
-                    use_active_scene=True))
-            shrink_flat_images(fp)
+                export_gltf_glb(fp, quality, jpeg, draco, export_cameras=False, export_lights=False,
+                                export_extras=False, export_yup=True)
             mb = os.path.getsize(fp) / 1048576
             log.append(f"Amazon try {attempt}: {mb:.1f} MB, {tris:,} triangles (of {full:,}), textures {size}px, "
-                       + (f"JPEG q{quality}" if jpeg else "PNG") + (", Draco" if draco else ""))
+                       + (f"JPEG q{quality}" + (f" (smooth normal maps q{NORMAL_JPEG_Q})" if quality < NORMAL_JPEG_Q else "")
+                          if jpeg else "PNG")
+                       + (", Draco" if draco else ""))
             if target is None or mb * 1048576 <= target or last_pass:
                 break
             if geo_prev is not None and mb > geo_prev[0] * GEO_MIN_GAIN:

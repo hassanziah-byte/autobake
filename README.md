@@ -1,4 +1,4 @@
-# AutoBake (0.9.4-alpha)
+# AutoBake (0.9.5-alpha)
 
 Bake procedural materials to textures, check them live in the viewport, then export an FBX for C4D and/or a lightweight GLB.
 
@@ -6,13 +6,13 @@ Bake procedural materials to textures, check them live in the viewport, then exp
 
 **Drag this link into any Blender 5.3+ window:**
 
-[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.4%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.4-alpha/autobake-0.9.4-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
+[![Drag into Blender to install](https://img.shields.io/badge/Drag%20into%20Blender-Install%20AutoBake%200.9.5%20alpha-E87D0D?style=for-the-badge&logo=blender&logoColor=white)](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.5-alpha/autobake-0.9.5-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)
 
-or this text link: **[AutoBake 0.9.4 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.4-alpha/autobake-0.9.4-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
+or this text link: **[AutoBake 0.9.5 alpha for Blender](https://github.com/hassanziah-byte/autobake/releases/download/v0.9.5-alpha/autobake-0.9.5-alpha.zip?repository=https%3A%2F%2Fgithub.com%2Fhassanziah-byte%2Fautobake%2Freleases%2Flatest%2Fdownload%2Findex.json&blender_version_min=5.3.0)**
 
 > **First install: drag & drop twice.** The first drop asks to add the AutoBake repository (and to allow online access if it's off); accept it. Drag the link in again and click **Install**. After that, Blender shows updates for AutoBake like any other extension.
 
-Manual install: download `autobake-0.9.4-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
+Manual install: download `autobake-0.9.5-alpha.zip` from [Releases](https://github.com/hassanziah-byte/autobake/releases), then Edit › Preferences › Get Extensions › ⌄ › Install from Disk. Uninstall older versions first.
 
 **Where:** 3D Viewport › Sidebar (N) › **AutoBake**. Save the .blend first, because the default folders sit next to it.
 
@@ -80,7 +80,7 @@ AutoBake_Export/
   **How the GLB gets lighter (any product):**
   1. **Finest clean shape that fits.** For each part AutoBake takes the finest Subdivision level that can fit the budget, merging only faces that are flat to each other (within 2°). Curved edges, rims, silhouettes, material borders and UV seams don't move, and the shape may change by at most 0.2% of the part's size. On a magnetic bracelet (19 links sharing 200K triangles) this keeps the panels crisp: no wavy edges and no streaks on polished metal. Material borders stay within ~0.3% of the original in `tests/verify_glb_reduction.py`; decimating the full-detail mesh zig-zagged them about 7-10% longer.
   2. **Decimate only as a last resort.** If no level can be made to fit that way, the level just above the budget is flattened, then decimated for the rest. Only those decimated parts get a **high-to-low normal map** baked from their full-detail version, so they shade like the original. No ray casting is used: full and reduced mesh share one bake-UV layout, so the full mesh's normal is baked per texel into the reduced mesh's tangent space. Parts that kept their true shape keep their own normal maps (brushed stays brushed). A full-surface 8-bit JPEG normal map only adds blocky noise to smooth metal in web viewers.
-  3. **Flat textures cost nothing.** Single-colour maps (plain materials) are stored as tiny lossless PNGs inside the GLB, about 0.3 MB instead of about 1.3 MB on the bracelet. The size limit can then keep a higher JPEG quality for the textures with real detail. JPEG quality steps down by 5 and stops at the best quality that fits. If brushed or textured parts still show 8×8 blocks, raise **Limit Size** (Amazon itself sets no file limit).
+  3. **Flat textures cost nothing.** Single-colour maps (plain materials) are stored as tiny lossless PNGs inside the GLB, about 0.3 MB instead of about 1.3 MB on the bracelet. The size limit can then keep a higher JPEG quality for the textures with real detail. JPEG quality steps down by 5 and stops at the best quality that fits. **Smooth normal maps stay at JPEG quality 98.** Their gentle gradients turn into 8×8 blocks below that, which polished metal shows (measured block-edge strength about 3× at q90, 2× at q95, 1.1× at q98). Each normal map is checked after export, and only the blocky ones are swapped for the q98 version. Colour, roughness and noisy maps keep the smaller quality the size limit chose.
 
   Parts baked with AutoBake older than 0.9.2 that have Mirror/Array **and** Subdivision keep their bake UV after Subdivision, which would force the GLB to decimate them. Since 0.9.3 the export fixes this automatically (**Update old bakes**, on by default): it first re-bakes those parts into the same texture folder at the same resolution, so every export gets the clean result. Parts that can't be updated (original materials or texture folder missing) are named in the export log.
 
