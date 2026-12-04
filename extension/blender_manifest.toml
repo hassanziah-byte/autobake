@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "autobake"
-version = "0.9.3-alpha"
+version = "0.9.4-alpha"
 name = "AutoBake"
 tagline = "One-click bake of procedural materials to FBX/GLB-ready textures"
 maintainer = "hassanziah-byte"

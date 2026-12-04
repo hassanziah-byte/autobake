@@ -12,6 +12,8 @@ triangle budget, optional Draco) that can auto-fit under a size target. The scen
 """
 import bpy, bmesh, os, math, re, json, shutil, time
 import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 from bpy.props import StringProperty, EnumProperty, IntProperty, BoolProperty, FloatProperty, PointerProperty
 
 PRINCIPLED = "ShaderNodeBsdfPrincipled"
@@ -1196,6 +1198,7 @@ class ExportCopies:
         self.pairs, self.base, self.cache, self.extra, self.pair_base = [], [], {}, [], []
         self.src, self.levels, self.clean, self.old_rig = {}, {}, None, []
         self.decimated, self.detail = {}, {}  # reduced meshes; high-to-low normal bakes per reduced mesh
+        self.collapsed = set()  # reduced meshes that had to be decimated (lost shape) -> get a detail bake
         dg = context.evaluated_depsgraph_get()
         for o in objs:
             key = modifier_key(o)
@@ -1267,35 +1270,108 @@ class ExportCopies:
             self._like_base(self.levels[k], base)  # materials may have been swapped since
         return self.levels[k]
 
-    def _reduce(self, me, ratio):
-        """Fewer triangles, best shape first: drop subdivision levels (clean edges, round rims, exact material
-        borders) to the lowest level still above the target, then decimate only the small rest."""
-        target = ratio * tri_count(me)
-        src, n_lv = me, 0
-        o = self.src.get(me.name)
-        if o is not None:
-            n_lv = max((m.levels for m in lowerable_subsurfs(o)), default=0)
-        for drop in range(1, n_lv + 1):
-            cand = self._level(me, drop)
-            if tri_count(cand) < target:
-                break
-            src = cand
-        r = target / max(1, tri_count(src))
-        if r >= 0.98:
-            return src
-        k = (src.name, round(r, 4))
-        if k in self.decimated:
-            return self.decimated[k]
-        tmp = bpy.data.objects.new("__ab_dec", src)
+    def _dissolve(self, src, deg):
+        """Planar reduction: merge neighbouring faces that are flat to within `deg` degrees. Curved edges, rims,
+        silhouettes, material borders and UV seams are left exactly as they are."""
+        tmp = bpy.data.objects.new("__ab_flat", src)
         self.context.scene.collection.objects.link(tmp)
-        mod = tmp.modifiers.new("Decimate", "DECIMATE")
-        mod.ratio = r
+        mod = tmp.modifiers.new("Planar", "DECIMATE")
+        mod.decimate_type, mod.angle_limit = "DISSOLVE", math.radians(deg)
+        mod.delimit = {"MATERIAL", "SEAM", "SHARP", "UV"}
         dg = self.context.evaluated_depsgraph_get()
         dg.update()
         low = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
         bpy.data.objects.remove(tmp)
-        self.decimated[k] = fix_low_normals(self.context, low)
-        return self.decimated[k]
+        return low
+
+    @staticmethod
+    def _shape_error(src, low):
+        """Largest distance from src's vertices to low's surface, as a fraction of src's size."""
+        co = np.empty(len(low.vertices) * 3, np.float32)
+        low.vertices.foreach_get("co", co)
+        tree = BVHTree.FromPolygons([Vector(v) for v in co.reshape(-1, 3)], [tuple(p.vertices) for p in low.polygons])
+        pts = np.empty(len(src.vertices) * 3, np.float32)
+        src.vertices.foreach_get("co", pts)
+        pts = pts.reshape(-1, 3)
+        if len(pts) > 60000:
+            pts = pts[::len(pts) // 60000 + 1]
+        size = float(np.linalg.norm(pts.max(0) - pts.min(0))) or 1.0
+        worst = 0.0
+        for p in pts:
+            hit = tree.find_nearest(Vector(p))
+            if hit[0] is not None:
+                worst = max(worst, hit[3])
+        return worst / size
+
+    def _planar(self, src, target):
+        """Smallest planar reduction of src that fits `target` triangles without changing its shape, or None."""
+        m = self._dissolve(src, PLANAR_MAX_DEG)
+        if tri_count(m) > target:
+            bpy.data.meshes.remove(m)
+            return None
+        lo, hi, best = 0.0, PLANAR_MAX_DEG, m
+        for _ in range(6):  # least flattening that still fits
+            mid = (lo + hi) / 2
+            c = self._dissolve(src, mid)
+            if tri_count(c) <= target:
+                bpy.data.meshes.remove(best)
+                best, hi = c, mid
+            else:
+                bpy.data.meshes.remove(c)
+                lo = mid
+        if self._shape_error(src, best) > PLANAR_TOL:
+            bpy.data.meshes.remove(best)
+            return None
+        return fix_low_normals(self.context, best)
+
+    def _reduce(self, me, ratio):
+        """Fewer triangles, best shape first (finest subdivision level that fits):
+        1. a subdivision level that fits as is, or one made to fit by merging only its flat faces (planar: crisp
+           panel edges, round rims, exact material borders and UVs - nothing curved moves);
+        2. only when no level can be made to fit that way: the level just above the target, flat faces merged,
+           then a light decimate for the rest."""
+        target = ratio * tri_count(me)
+        k = (me.name, round(target))
+        if k in self.decimated:
+            return self.decimated[k]
+        o = self.src.get(me.name)
+        n_lv = max((m.levels for m in lowerable_subsurfs(o)), default=0) if o is not None else 0
+        above, res = me, None
+        for drop in range(0, n_lv + 1):
+            lv = me if drop == 0 else self._level(me, drop)
+            t = tri_count(lv)
+            if t <= target:
+                if t >= LEVEL_MIN_FILL * target or drop == 0:
+                    return lv
+                break  # this level is far too coarse: shape the finer one down instead
+            res = self._planar(lv, target)
+            if res is not None:
+                break
+            above = lv
+        if res is None:
+            pre = self._dissolve(above, PLANAR_MAX_DEG)
+            if self._shape_error(above, pre) > PLANAR_TOL:
+                bpy.data.meshes.remove(pre)
+                pre = above
+            r = target / max(1, tri_count(pre))
+            if r >= 0.98:
+                res = pre if pre is above else fix_low_normals(self.context, pre)
+            else:
+                tmp = bpy.data.objects.new("__ab_dec", pre)
+                self.context.scene.collection.objects.link(tmp)
+                mod = tmp.modifiers.new("Decimate", "DECIMATE")
+                mod.ratio = r
+                dg = self.context.evaluated_depsgraph_get()
+                dg.update()
+                low = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True,
+                                                      depsgraph=dg)
+                bpy.data.objects.remove(tmp)
+                if pre is not above and pre.users == 0:
+                    bpy.data.meshes.remove(pre)
+                res = fix_low_normals(self.context, low)
+                self.collapsed.add(res.name)
+        self.decimated[k] = res
+        return res
 
     def set_ratio(self, ratio):
         """Point every copy at a decimated version of its base mesh (ratio 1 = full detail)."""
@@ -1595,7 +1671,95 @@ def write_c4d_guide(folder, name, usage, renderer="REDSHIFT"):
         f.write(setup + "\nMaterials\n" + "\n".join(lines))
 
 
+PLANAR_MAX_DEG = 2.0  # planar reduction: only faces this flat to each other are merged
+PLANAR_TOL = 0.002  # ... and the shape may move at most 0.2% of the part's size
+LEVEL_MIN_FILL = 0.5  # a coarser subdivision level is used as is only if it fills half the triangle budget
 GEO_MIN_GAIN = 0.9  # a triangle cut must shrink the file by 10%+, or it's undone (textures dominate the size)
+
+
+PNG_SIG = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+
+def _png_solid(w, h, rgba):
+    """A w x h single-colour PNG (8-bit RGB or RGBA), a few KB however large."""
+    import zlib, struct
+    ch = 4 if rgba[3] < 255 else 3
+    row = b"\x00" + bytes(rgba[:ch]) * w
+    raw = zlib.compress(row * h, 9)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6 if ch == 4 else 2, 0, 0, 0)
+    return PNG_SIG + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
+
+
+def shrink_flat_images(fp):
+    """In a written GLB, re-encode every single-colour texture (plain materials baked to flat maps) as a tiny lossless
+    PNG of the same size: a flat 2K JPEG still costs ~70 KB, the PNG a few KB, and the saved space lets the size cap
+    keep a higher JPEG quality for the textures with real detail. Returns the bytes saved."""
+    import struct, tempfile
+    with open(fp, "rb") as f:
+        data = f.read()
+    if data[:4] != b"glTF":
+        return 0
+    jlen = struct.unpack_from("<I", data, 12)[0]
+    gl = json.loads(data[20:20 + jlen])
+    off = 20 + jlen
+    blen = struct.unpack_from("<I", data, off)[0]
+    bin_ = data[off + 8:off + 8 + blen]
+    views = gl.get("bufferViews", [])
+    new = {}
+    tmpdir = tempfile.mkdtemp(prefix="ab_glb_")
+    try:
+        for i, im in enumerate(gl.get("images", [])):
+            if "bufferView" not in im or im.get("mimeType") not in ("image/jpeg", "image/png"):
+                continue
+            v = views[im["bufferView"]]
+            raw = bin_[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]]
+            if len(raw) < 16384:
+                continue  # already tiny
+            path = os.path.join(tmpdir, f"{i}.{'jpg' if im['mimeType'] == 'image/jpeg' else 'png'}")
+            with open(path, "wb") as f:
+                f.write(raw)
+            img = bpy.data.images.load(path)
+            try:
+                img.colorspace_settings.name = "Non-Color"  # raw stored values
+                w, h = img.size
+                if w * h == 0:
+                    continue
+                px = np.empty(w * h * 4, np.float32)
+                img.pixels.foreach_get(px)
+                px = px.reshape(-1, 4)
+                lo, hi = px.min(0), px.max(0)
+                if float((hi - lo).max()) > 3.0 / 255.0:
+                    continue  # real texture detail
+                rgba = tuple(int(round(c * 255)) for c in px.mean(0))
+                new[im["bufferView"]] = (i, _png_solid(w, h, rgba))
+            finally:
+                bpy.data.images.remove(img)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if not new:
+        return 0
+    out, nb = bytearray(), 0
+    for k, v in enumerate(views):
+        chunk = new[k][1] if k in new else bin_[v.get("byteOffset", 0):v.get("byteOffset", 0) + v["byteLength"]]
+        while len(out) % 4:
+            out.append(0)
+        v["byteOffset"], v["byteLength"] = len(out), len(chunk)
+        out += chunk
+    while len(out) % 4:
+        out.append(0)
+    for i, _png in new.values():
+        gl["images"][i]["mimeType"] = "image/png"
+    gl["buffers"][0]["byteLength"] = len(out)
+    js = json.dumps(gl, separators=(",", ":")).encode()
+    js += b" " * (-len(js) % 4)
+    body = struct.pack("<I", len(js)) + b"JSON" + js + struct.pack("<I", len(out)) + b"BIN\x00" + bytes(out)
+    blob = b"glTF" + struct.pack("<II", 2, 12 + len(body)) + body
+    with open(fp, "wb") as f:
+        f.write(blob)
+    return len(data) - len(blob)
 
 
 def export_glb(context, s, ec, folder, name, log):
@@ -1636,6 +1800,7 @@ def export_glb(context, s, ec, folder, name, log):
                     export_jpeg_quality=s.jpeg_quality, export_image_quality=s.jpeg_quality,
                     export_draco_mesh_compression_enable=s.glb_draco, export_animations=False,
                     use_active_scene=True))
+            shrink_flat_images(fp)
         finally:
             for n, img in swaps:
                 n.image = img
@@ -1924,12 +2089,15 @@ def bake_low_detail(context, ec, size, margin, log, mats, imgs):
     No ray casting (rays hit the wrong layer on stacked parts like a clear coat over a magnet): full and reduced
     mesh share one bake-UV layout, so 1) the full mesh's shading normal (its normal maps included) is baked per
     texel in object space, 2) the reduced mesh shades with exactly that normal and bakes it into its own tangent
-    space. Only meshes with an AutoBake UV qualify. New materials / images are appended to mats / imgs."""
+    space. Only meshes with an AutoBake UV that had to be decimated qualify: planar / subdivision-level reductions
+    keep the true shape, and on them a full-surface 8-bit JPEG normal map only adds blocky noise to smooth metal
+    (seen in web viewers) and replaces the material's own normal map. New materials / images are appended to mats / imgs."""
     sc = context.scene
     todo = {}
     for (o, d), b in zip(ec.pairs, ec.pair_base):
         base = bpy.data.meshes.get(b)
-        if d.data is not base and base is not None and BAKE_UV in d.data.uv_layers and BAKE_UV in base.uv_layers:
+        if (d.data is not base and base is not None and d.data.name in ec.collapsed  # planar / level: true shape
+                and BAKE_UV in d.data.uv_layers and BAKE_UV in base.uv_layers):
             todo[d.data] = base
     if not todo:
         return 0
@@ -2112,7 +2280,7 @@ def export_glb_amazon(context, s, ec, folder, name, log):
     try:
         ec.set_ratio(1.0)
         dims = place_on_floor(ec, s.amazon_align) if s.amazon_align != "NONE" else None
-        for attempt in range(1, 13):
+        for attempt in range(1, 21):
             if prepared != size:  # (re)build export materials at this texture size
                 if prepared is not None:
                     release()
@@ -2144,6 +2312,7 @@ def export_glb_amazon(context, s, ec, folder, name, log):
                     export_draco_mesh_compression_enable=draco, export_animations=False,
                     export_cameras=False, export_lights=False, export_extras=False, export_yup=True,
                     use_active_scene=True))
+            shrink_flat_images(fp)
             mb = os.path.getsize(fp) / 1048576
             log.append(f"Amazon try {attempt}: {mb:.1f} MB, {tris:,} triangles (of {full:,}), textures {size}px, "
                        + (f"JPEG q{quality}" if jpeg else "PNG") + (", Draco" if draco else ""))
@@ -2157,8 +2326,8 @@ def export_glb_amazon(context, s, ec, folder, name, log):
             geo_prev = None
             if not jpeg:
                 jpeg = True
-            elif quality > 60:
-                quality = max(60, quality - 10)
+            elif quality > 60:  # small steps: stop at the best quality that fits
+                quality = max(60, quality - 5)
             elif not draco:
                 draco = True
             elif size > 2048:

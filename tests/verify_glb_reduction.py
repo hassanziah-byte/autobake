@@ -3,7 +3,8 @@ material), like jewelry links with magnets.
 Checks:
   1. the bake UV rig sits before Subdivision (so lower levels keep the same textures)
   2. reduced mesh: material borders stay on the full-detail borders (old decimate-only path made sawtooth rims)
-  3. high-to-low normal bake: with an identical 'reduced' mesh it must reproduce the original normal map
+  3. high-to-low normal bake (decimated meshes only): with an identical 'reduced' mesh it must reproduce the
+     original normal map
 Run: ./run_blender.sh tests/verify_glb_reduction.py -- <out_dir>
 """
 import bpy, bmesh, sys, os, json, importlib.util, math
@@ -143,6 +144,7 @@ if R["border_length_error_pct"]["new"] > 5 or not R["border_length_error_pct"]["
 # --- 3. detail bake self-consistency: identical 'reduced' mesh -> same normal map as the bake
 low = full.copy()
 ec.pairs[0][1].data = low
+ec.collapsed.add(low.name)  # the detail bake only runs on decimated meshes
 mats, imgs = [], []
 n = ab.bake_low_detail(bpy.context, ec, 1024, 4, log, mats, imgs)
 
@@ -186,8 +188,10 @@ elog = []
 for _ in ab.export_job(s, os.path.join(OUT, "exp"), [ob], "Plate", elog, {"files": []}):
     pass
 R["export"] = [l for l in elog if "try" in l or "detail" in l or "triangles" in l]
-if not any("normal map of 1 reduced" in l for l in elog):
-    problems.append("export did not bake the detail normal map")
+# planar / subdivision-level reductions keep the true shape -> no full-surface detail normal map (it put blocky
+# JPEG noise on smooth metal in web viewers and replaced the material's own normal map)
+if any("normal map of" in l for l in elog):
+    problems.append("detail normal map baked although the reduction kept the shape")
 if not any("check PASS" in l and "triangles" in l for l in elog):
     problems.append("triangle check did not pass")
 mods = [m.name for m in ob.modifiers]
@@ -201,6 +205,19 @@ if any("Baked with AutoBake < 0.9.2" in l for l in elog):
 R["export"] += [l for l in elog if "Updated" in l]
 if os.path.isdir(os.path.join(OUT, "tex", "Plate", "Plate")):
     problems.append("updated bake went into a nested folder instead of replacing the old textures")
+
+# flat single-colour maps are re-encoded as tiny PNGs inside the GLB, and the file must still load
+import struct
+glb = os.path.join(OUT, "exp", "GLB", "Plate.glb")
+raw = open(glb, "rb").read()
+gl = json.loads(raw[20:20 + struct.unpack_from("<I", raw, 12)[0]])
+R["image_types"] = sorted(im.get("mimeType") for im in gl.get("images", []))
+if "image/png" not in R["image_types"]:
+    problems.append(f"flat maps not stored as PNG: {R['image_types']}")
+n0 = len(bpy.data.objects)
+bpy.ops.import_scene.gltf(filepath=glb)
+if len(bpy.data.objects) <= n0:
+    problems.append("rewritten GLB does not import")
 
 R["problems"] = problems
 print(json.dumps(R, indent=1, default=str))
