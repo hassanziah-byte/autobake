@@ -1736,10 +1736,10 @@ def _normal_images(gl):
             if "normalTexture" in m and m["normalTexture"].get("index") is not None}
 
 
-def _jpeg_blockiness(raw):
-    """How much stronger pixel steps are on JPEG's 8-pixel block edges than inside the blocks (1.0 = no blocks)."""
+def _decode(raw):
+    """Pixels (h, w, 3 float) of an encoded image, via Blender's loader."""
     import tempfile
-    fd, path = tempfile.mkstemp(suffix=".jpg")
+    fd, path = tempfile.mkstemp(suffix=".png" if raw[:4] == PNG_SIG[:4] else ".jpg")
     os.close(fd)
     img = None
     try:
@@ -1748,28 +1748,79 @@ def _jpeg_blockiness(raw):
         img = bpy.data.images.load(path)
         img.colorspace_settings.name = "Non-Color"
         w, h = img.size
-        if w < 16 or h < 16:
-            return 1.0
         px = np.empty(w * h * 4, np.float32)
         img.pixels.foreach_get(px)
-        g = px.reshape(h, w, 4)[:, :, :3].mean(2)
-        dx = np.abs(np.diff(g, axis=1))
-        edge = (np.arange(dx.shape[1]) % 8) == 7
-        return float(dx[:, edge].mean() / max(float(dx[:, ~edge].mean()), 1e-7))
+        return px.reshape(h, w, 4)[:, :, :3]
     finally:
         if img is not None:
             bpy.data.images.remove(img)
         os.remove(path)
 
 
-BLOCKY = 1.3  # block-edge ratio above which a normal map gets the high-quality version
+def _jpeg_blockiness(raw):
+    """How much stronger pixel steps are on JPEG block edges (8 px; 16 px for half-resolution colour) than inside
+    the blocks, worst of brightness and the two colour differences (1.0 = no blocks). Normal maps keep their
+    direction in the colour channels, which JPEG stores at half resolution - brightness alone misses that."""
+    p = _decode(raw)
+    if p.shape[0] < 32 or p.shape[1] < 32:
+        return 1.0
+    worst = 1.0
+    for c in (p.mean(2), p[:, :, 0] - p[:, :, 1], p[:, :, 2] - p[:, :, 1]):
+        dx = np.abs(np.diff(c, axis=1))
+        col = np.arange(dx.shape[1])
+        for n in (8, 16):
+            edge = (col % n) == n - 1
+            worst = max(worst, float(dx[:, edge].mean() / max(float(dx[:, ~edge].mean()), 1e-7)))
+    return worst
+
+
+def _jpeg_encode(raw, quality, subsampling):
+    """Re-encode an image as JPEG with the given colour subsampling ("4:4:4" = full-resolution colour; Blender's own
+    JPEG writer always uses "4:2:0", which can turn normal-map detail into blocks). Uses OpenImageIO (bundled with
+    Blender 4.1+); returns None when it isn't available."""
+    try:
+        import OpenImageIO as oiio
+    except ImportError:
+        return None
+    import tempfile
+    d = tempfile.mkdtemp(prefix="ab_444_")
+    try:
+        src = os.path.join(d, "in.png" if raw[:4] == PNG_SIG[:4] else "in.jpg")
+        with open(src, "wb") as f:
+            f.write(raw)
+        buf = oiio.ImageBuf(src)
+        if buf.spec().nchannels > 3:
+            buf = oiio.ImageBufAlgo.channels(buf, (0, 1, 2))
+        spec = oiio.ImageSpec(buf.spec())
+        spec.set_format(oiio.UINT8)
+        spec.attribute("Compression", f"jpeg:{quality}")
+        spec.attribute("jpeg:subsampling", subsampling)
+        dst = os.path.join(d, "out.jpg")
+        out = oiio.ImageOutput.create(dst)
+        if out is None or not out.open(dst, spec):
+            return None
+        out.write_image(buf.get_pixels(oiio.UINT8))
+        out.close()
+        with open(dst, "rb") as f:
+            return f.read()
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+BLOCKY = 1.5  # block-edge ratio above which a normal map gets the high-quality version (a visibly blocky
+#               brushed logo plate measured 2.4; noisy or near-flat maps sit at 1.1-1.6 and look fine)
+BLOCKY_GAIN = 0.75  # ...and only when the high-quality version is clearly less blocky
 
 
 def splice_normal_maps(fp, donor):
-    """Replace the normal-map images of GLB `fp` that came out blocky with those of `donor` (the same export at
-    high JPEG quality). Smooth normal maps hold very gentle gradients: JPEG below ~q98 turns them into 8x8 blocks
-    that polished metal shows clearly (colour / roughness maps and noisy normal maps look fine at much lower
-    quality, so they keep the small version). Returns the number of images swapped."""
+    """Replace the normal-map images of GLB `fp` that came out blocky with the exact pixels from `donor` (the same
+    export, lossless), re-encoded at JPEG q98 - with full-resolution colour (4:4:4) or the usual half-resolution
+    colour, whichever comes out less blocky (4:4:4 fixes brushed / patterned maps; near-flat maps are cleaner and
+    smaller at 4:2:0). Smooth normal maps hold very gentle gradients that polished metal shows clearly; colour /
+    roughness maps and noisy normal maps look fine at much lower quality, so they keep the small version.
+    Returns the number of images swapped."""
     a, b = _glb_read(fp), _glb_read(donor)
     if a is None or b is None:
         return 0
@@ -1777,33 +1828,48 @@ def splice_normal_maps(fp, donor):
     ims, ims2 = gl.get("images", []), gl2.get("images", [])
     n = 0
     for i in _normal_images(gl):
-        if i < len(ims) and i < len(ims2) and ims[i].get("name") == ims2[i].get("name") \
-                and "bufferView" in ims[i] and "bufferView" in ims2[i] \
-                and ims[i].get("mimeType") == "image/jpeg" and _jpeg_blockiness(views[ims[i]["bufferView"]]) > BLOCKY:
-            views[ims[i]["bufferView"]] = views2[ims2[i]["bufferView"]]
-            ims[i]["mimeType"] = ims2[i].get("mimeType", ims[i].get("mimeType"))
-            n += 1
+        if not (i < len(ims) and i < len(ims2) and ims[i].get("name") == ims2[i].get("name")
+                and "bufferView" in ims[i] and "bufferView" in ims2[i] and ims[i].get("mimeType") == "image/jpeg"):
+            continue
+        cur = _jpeg_blockiness(views[ims[i]["bufferView"]])
+        if cur <= BLOCKY:
+            continue
+        hq = views2[ims2[i]["bufferView"]]
+        cands = [e for e in (_jpeg_encode(hq, NORMAL_JPEG_Q, sub) for sub in ("4:2:0", "4:4:4")) if e is not None]
+        if cands:
+            scored = sorted(((len(e), _jpeg_blockiness(e), e) for e in cands), key=lambda c: c[0])
+            best = min(c[1] for c in scored)
+            if best > cur * BLOCKY_GAIN:
+                continue  # re-encoding gains nothing visible - keep the small version
+            hq = next(c[2] for c in scored if c[1] <= best * 1.1)  # smallest of the cleanest
+            mime = "image/jpeg"
+        else:  # no OpenImageIO: the lossless image as is
+            mime = ims2[i].get("mimeType", "image/png")
+        views[ims[i]["bufferView"]] = hq
+        ims[i]["mimeType"] = mime
+        n += 1
     if n:
         _glb_write(fp, gl, views)
     return n
 
 
-NORMAL_JPEG_Q = 98  # measured: 8x8 block edges ~1.1x (none) at 98, ~2x at 95, ~3x at 90
+NORMAL_JPEG_Q = 98  # brushed logo plate normal map: block edges 1.3x at 4:4:4 vs 2.4x with Blender's own JPEG (which
+#                     always halves colour resolution - still 1.7x at q100); below q98 blocks return either way
 
 
 def export_gltf_glb(fp, quality, jpeg, draco, **extra):
-    """Write the selection as GLB; normal maps always at NORMAL_JPEG_Q, single-colour maps as tiny PNGs."""
+    """Write the selection as GLB. Blocky normal maps are re-encoded at NORMAL_JPEG_Q with full colour resolution
+    (from a lossless twin export), single-colour maps become tiny PNGs."""
     kw = dict(filepath=fp, export_format="GLB", use_selection=True, export_apply=True,
               export_image_format="JPEG" if jpeg else "AUTO", export_jpeg_quality=quality,
               export_image_quality=quality, export_draco_mesh_compression_enable=draco, export_animations=False,
               use_active_scene=True)
     kw.update(extra)
     bpy.ops.export_scene.gltf(**op_kwargs(bpy.ops.export_scene.gltf, **kw))
-    if jpeg and quality < NORMAL_JPEG_Q:
+    if jpeg:
         hi = fp[:-4] + "__ab_hq.glb"
         try:
-            kw.update(filepath=hi, export_jpeg_quality=NORMAL_JPEG_Q, export_image_quality=NORMAL_JPEG_Q,
-                      export_draco_mesh_compression_enable=False)
+            kw.update(filepath=hi, export_image_format="AUTO", export_draco_mesh_compression_enable=False)
             bpy.ops.export_scene.gltf(**op_kwargs(bpy.ops.export_scene.gltf, **kw))
             splice_normal_maps(fp, hi)
         finally:
@@ -2400,7 +2466,7 @@ def export_glb_amazon(context, s, ec, folder, name, log):
                                 export_extras=False, export_yup=True)
             mb = os.path.getsize(fp) / 1048576
             log.append(f"Amazon try {attempt}: {mb:.1f} MB, {tris:,} triangles (of {full:,}), textures {size}px, "
-                       + (f"JPEG q{quality}" + (f" (smooth normal maps q{NORMAL_JPEG_Q})" if quality < NORMAL_JPEG_Q else "")
+                       + (f"JPEG q{quality}" + f" (smooth normal maps q{NORMAL_JPEG_Q})"
                           if jpeg else "PNG")
                        + (", Draco" if draco else ""))
             if target is None or mb * 1048576 <= target or last_pass:

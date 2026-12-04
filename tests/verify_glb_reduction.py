@@ -219,6 +219,39 @@ bpy.ops.import_scene.gltf(filepath=glb)
 if len(bpy.data.objects) <= n0:
     problems.append("rewritten GLB does not import")
 
+# blocky normal maps: a brushed normal map through Blender's JPEG (always half-resolution colour) gets blocks;
+# the full-colour re-encode must remove them, and a near-flat map must not be "fixed" into something worse
+import numpy as np
+rng = np.random.default_rng(1)
+W = 512
+streak = np.cumsum(rng.normal(0, 1, (W, W)), axis=1)  # brushed: long horizontal streaks, varying per row
+streak = (streak - streak.mean(1, keepdims=True)) / (streak.std(1, keepdims=True) + 1e-6)
+nx = 0.5 + 0.08 * streak
+ny = 0.5 + 0.08 * np.roll(streak, 7, axis=0)
+brushed = np.dstack([nx, ny, np.full((W, W), 0.95), np.ones((W, W))]).astype(np.float32)
+
+
+def enc(pixels, fmt, q=75):
+    im = bpy.data.images.new("t_" + fmt, W, W)
+    im.colorspace_settings.name = "Non-Color"
+    im.pixels.foreach_set(pixels.ravel())
+    sc = bpy.context.scene.render.image_settings
+    sc.file_format, sc.color_mode, sc.quality = fmt, "RGB", q
+    path = os.path.join(OUT, f"t.{fmt.lower()}")
+    im.save_render(path, scene=bpy.context.scene)
+    bpy.data.images.remove(im)
+    return open(path, "rb").read()
+
+
+low = ab._jpeg_blockiness(enc(brushed, "JPEG", 75))
+fixed = ab._jpeg_encode(enc(brushed, "PNG"), ab.NORMAL_JPEG_Q, "4:4:4")
+R["normal_blocks"] = {"blender_q75": round(low, 2),
+                      "reencoded_444": round(ab._jpeg_blockiness(fixed), 2) if fixed else None}
+if low <= ab.BLOCKY:
+    problems.append(f"test normal map not blocky enough to test ({low:.2f})")
+if fixed is None or ab._jpeg_blockiness(fixed) > low * ab.BLOCKY_GAIN:
+    problems.append(f"4:4:4 re-encode does not remove normal-map blocks: {R['normal_blocks']}")
+
 R["problems"] = problems
 print(json.dumps(R, indent=1, default=str))
 sys.exit(1 if problems else 0)
