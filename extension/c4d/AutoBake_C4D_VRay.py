@@ -1,8 +1,10 @@
 """AutoBake -> Cinema 4D: build V-Ray Materials from an AutoBake FBX package.
 
 HOW TO USE (Cinema 4D with V-Ray for Cinema 4D installed)
-  1. Extensions > Script Manager > File > Import... and pick this file (it ships in every AutoBake FBX package),
-     or drag it into the Script Manager. Then click "Execute".
+  1. Extensions > User Scripts > Run Script... and pick this file (it ships in every AutoBake FBX package).
+     (Not Script Manager > Import + Execute: Cinema 4D answers "Unknown script file" for scripts imported from
+     outside its scripts folder. To keep it in the menu, copy this file into Extensions > User Scripts >
+     Script Folder... and restart Cinema 4D; it then shows up under Extensions > User Scripts.)
   2. Pick the package's  autobake_materials.json  (or the .fbx next to it).
   3. If the model isn't in the scene yet, the script merges the FBX first.
   4. For every material in the package it creates a V-Ray Material with all maps in the right slots

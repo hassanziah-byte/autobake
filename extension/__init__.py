@@ -1612,8 +1612,8 @@ Setup (Redshift Standard Material, or C4D Standard/Physical)
     "VRAY": ("V-Ray", """
 Setup (V-Ray for Cinema 4D - V-Ray Material)
   The FBX imports with Cinema 4D standard materials; V-Ray needs its own. For each material listed below:
-   FASTEST: Extensions > Script Manager > File > Import "AutoBake_C4D_VRay.py" (in this folder) > Execute,
-   then pick autobake_materials.json. It builds every V-Ray Material below and swaps them in (Ctrl+Z undoes).
+   FASTEST: Extensions > User Scripts > Run Script... > pick "AutoBake_C4D_VRay.py" (in this folder),
+   then pick autobake_materials.json. (Script Manager > Import + Execute fails with "Unknown script file".) It builds every V-Ray Material below and swaps them in (Ctrl+Z undoes).
    By hand:
    1. Create a V-Ray Material and drag it onto the objects listed under "used by" (replace the imported one).
    2. Reflection: set Color to white, enable "Use Roughness" (Glossiness then works as roughness),
